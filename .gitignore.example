@@ -1,0 +1,26 @@
+# memory-doctor の生成物・バックアップを git 管理から外す例
+# （メモリ本体のバックアップや計画ファイルにはメモリの内容が含まれるため、
+#   ツールのフォルダやメモリの置き場所を git で管理する場合は入れておく）
+
+# 自分の環境設定（実パスが入るため公開しない）
+config.json
+
+# apply のバックアップと移出記録
+*.bak-*
+*.pre-*
+*.moves.json
+
+# 退避フォルダと、ジャーナル・監査ファイル
+memory-doctor-archive/
+.repair-journal.json
+.repair-journal-audit.json
+.memory-doctor-rehash-history.json
+
+# 計画ファイルの出力先
+reports/
+
+# 作業用の一時ファイル・ロック
+.memory-doctor.lock
+.*.tmp-*
+
+__pycache__/

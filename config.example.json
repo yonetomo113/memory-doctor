@@ -1,0 +1,76 @@
+{
+  "apply": {
+    "backup_directory": ""
+  },
+  "daily_logs": {
+    "directory": "~/memory",
+    "glob": "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md",
+    "warning_bytes": 102400
+  },
+  "files": [
+    {
+      "budget_bytes": 12000,
+      "name": "MEMORY.md",
+      "path": "~/MEMORY.md"
+    },
+    {
+      "budget_bytes": 10000,
+      "name": "people INDEX",
+      "path": "~/memory/people/INDEX.md"
+    },
+    {
+      "budget_bytes": 10000,
+      "name": "groups INDEX",
+      "path": "~/memory/groups/INDEX.md"
+    }
+  ],
+  "memory_file": "~/MEMORY.md",
+  "overflow_directory": "~/workspace/memory-overflow",
+  "archive_directory": "",
+  "overflow_plan": {
+    "exclude_keywords": [
+      "ない",
+      "禁止",
+      "不可",
+      "しない",
+      "ただし",
+      "除く",
+      "ません",
+      "厳禁",
+      "必ず",
+      "必須",
+      "のみ",
+      "限る",
+      "以外",
+      "避ける",
+      "must not",
+      "never",
+      "only if",
+      "do not",
+      "don't",
+      "avoid",
+      "required",
+      "always"
+    ],
+    "keep_marker": "<!-- memory-doctor:keep -->",
+    "minimum_item_bytes": 200,
+    "output": "reports/overflow-plan-{date}.json",
+    "protected_sections": [
+      "オーナー",
+      "メモリ運用ルール",
+      "絶対ルール"
+    ],
+    "target_file_pattern": "memory_detail_{date}.md",
+    "allowlist_mode": false,
+    "allow_marker": "<!-- memory-doctor:allow -->"
+  },
+  "stale": {
+    "current_problems_heading": "現在の問題",
+    "deadlines_heading": "期限",
+    "item_max_age_days": 30,
+    "resolved_heading": "解決済み",
+    "section_max_age_days": 30,
+    "similarity_threshold": 0.7
+  },
+  "base_dir": ""
+}

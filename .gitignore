@@ -1,0 +1,33 @@
+# memory-doctor の生成物・バックアップを git 管理から外す
+# （メモリ本体のバックアップや計画ファイルにはメモリの内容が含まれるため、
+#   ツールのフォルダやメモリの置き場所を git で管理する場合は入れておく）
+# .gitignore.example を基に作成し、ローカル設定と v8.3 適用バックアップの
+# 除外を追加した（2026-12-09、GitHub 公開準備）。
+
+# ローカル設定（個人のパス・予算を含むため公開しない。同梱は config.example.json）
+config.json
+
+# v8.3 適用時の検証済みバックアップ（旧本体の全文）
+*.pre-v8_3.bak
+
+# v8.3 修正キット一式（内部の配布物。公開リポジトリには含めない）
+fixkit-v83/
+
+# apply のバックアップと移出記録
+*.bak-*
+*.moves.json
+
+# 退避フォルダと、ジャーナル・監査ファイル
+memory-doctor-archive/
+.repair-journal.json
+.repair-journal-audit.json
+.memory-doctor-rehash-history.json
+
+# 計画ファイルの出力先
+reports/
+
+# 作業用の一時ファイル・ロック
+.memory-doctor.lock
+.*.tmp-*
+
+__pycache__/
