@@ -8,7 +8,7 @@ It checks memory files against configurable byte budgets, identifies potentially
 
 The tool uses Python 3's standard library only. It does not require external dependencies, API keys, network access, or external AI services.
 
-Release: 1.0.0
+Release: 1.2.0
 Internal development version: v8.3
 Plan file format version: 8
 
@@ -35,6 +35,7 @@ What it does
 | restore | Restore a previous memory file | Only with --yes |
 | repair | Inspect and resolve integrity problems | Only with --yes |
 | unlock | Inspect or remove an operation lock | Only with --yes |
+| update-check | Check GitHub for a newer release | No (the only command that uses the network; "auto" mode replaces the program file after verification and a backup) |
 
 The tool does not automatically delete stale information.
 
@@ -816,6 +817,7 @@ Important configuration fields:
 | stale | Stale-detection rules |
 | overflow_plan | Candidate selection, protection rules, and plan settings |
 | apply.backup_directory | Backup destination |
+| update.mode | How update-check reacts to a newer release: off / notify (default) / auto |
 
 Memory budget
 
@@ -931,6 +933,45 @@ For independently verifiable release evidence, associate the results with the te
 Passing tests does not eliminate the documented concurrent-editing and unsupported-Markdown limitations.
 
 ⸻
+
+Updating
+
+Show the installed version:
+
+```bash
+python3 memory_doctor.py --version
+```
+
+Check whether a newer release exists:
+
+```bash
+python3 memory_doctor.py update-check
+```
+
+`update-check` is the only command that uses the network. Every other command (check, stale, overflow-plan, apply, restore, repair, unlock) works entirely offline, exactly as before.
+
+What update-check does after the check is the owner's choice, set as `update.mode` in the configuration:
+
+| Mode | Behavior |
+|---|---|
+| off | Does not check at all |
+| notify (default) | Reports the new version and its release page; downloads nothing, changes nothing |
+| auto | Downloads the new memory_doctor.py, verifies it (Python syntax check, and its declared TOOL_VERSION must match the release), keeps the current file as memory_doctor.py.bak-<old version>, and only then replaces the file atomically |
+
+Nothing updates automatically unless "auto" is chosen explicitly. Any other `update.mode` value is a configuration error.
+
+To update by hand: with a git checkout, `git pull`. With a release download, replace only `memory_doctor.py`; your configuration (config.json) and your memory files (memory, detail files, and backups) are not part of the program file and stay in place.
+
+Compatibility: as long as the plan file format version (`plan_version`, currently 8) does not change, plans, configuration, and data written by an older release keep working in a newer one. A change to the format version is always called out in the changelog.
+
+⸻
+
+Version 1.2.0
+
+Version 1.2.0 adds version display and an owner-controlled update check for people who already installed the tool. It changes no safety behavior; the plan file format remains version 8 (the new `tool_version` field in check output and plan JSON is additive only).
+
+1. `--version` prints the tool version, and check output and plan JSON now carry `tool_version`.
+2. New command `update-check`: the only command that uses the network. It compares the installed version with the latest GitHub release and then follows `update.mode` — "off" (do not check), "notify" (default; report only), or "auto" (download, verify, back up, and replace). Nothing updates silently.
 
 Version 1.1.0
 

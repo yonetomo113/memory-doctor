@@ -72,5 +72,8 @@
     "section_max_age_days": 30,
     "similarity_threshold": 0.7
   },
+  "update": {
+    "mode": "notify"
+  },
   "base_dir": ""
 }

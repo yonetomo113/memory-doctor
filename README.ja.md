@@ -211,6 +211,8 @@ python3 memory_doctor.py repair --unarchive ovf-xxxxxxxxxxxx --yes  # 退避し�
 python3 memory_doctor.py unlock        # ロックファイルの中身を表示する
 python3 memory_doctor.py unlock --yes  # ロックファイルを削除する（生存中プロセスのものは拒否）
 python3 memory_doctor.py unlock --force --yes  # ロックファイルを強制解除する
+python3 memory_doctor.py --version     # 版を表示する
+python3 memory_doctor.py update-check  # GitHub の最新リリースを確認する（通信するのはこのコマンドだけ。既定は知らせるだけ）
 ```
 
 既定では同じフォルダの `config.json` を読みます。別の設定を使う場合：
@@ -377,6 +379,15 @@ python3 memory_doctor.py overflow-plan --output -   # 標準出力
 - 強制解除は `--force --yes` でのみ可能です。
 - ロックが無い場合はその旨を表示して終了コード 0 を返します。
 
+### `update-check`
+
+GitHub の最新リリースを確認し、現在の版（`--version` で表示される `TOOL_VERSION`）と比べます。**通信するのはこのコマンドだけで、他のコマンド（check／stale／overflow-plan／apply／restore／repair／unlock）は一切通信しません。** 確認の後にどうするかは設定 `update.mode` で本人が選びます（既定は `notify`）。
+
+- `off`：確認自体をしません。設定が off である旨を表示して終わります（何も取得しません）。
+- `notify`（既定）：新しい版があれば、版番号とリリースページの URL を知らせるだけです。ダウンロードも変更もしません。
+- `auto`：新しい版があれば `memory_doctor.py` をダウンロードして差し替えます。ただし差し替え前に必ず、ダウンロードしたファイルが Python として構文チェックを通ること、そのファイル内の `TOOL_VERSION` が目標の版と一致することを確認し、現在のファイルを `memory_doctor.py.bak-<旧版>` として同じフォルダに残します。どれか失敗したら差し替えずに報告します（終了コード 3）。差し替えは一時ファイル経由で原子的に行います。
+- リリース情報の取得に失敗した場合は終了コード 2 で、理由を表示します。メモリファイルには一切触りません。
+
 ## 終了コード
 
 | コード | check | stale | overflow-plan | apply | restore | repair |
@@ -390,6 +401,8 @@ python3 memory_doctor.py overflow-plan --output -   # 標準出力
 | 6 | 整合性の故障（参照切れ・孤立・中断の残り・二重保持・正規化のみ一致・repair ジャーナルの残り） | ― | ― | 適用後の `check` で整合性の故障が見つかった | 戻せたが、整合性の残件がある（`repair` で片づけ可能） | 実行したが、整合性の故障が残っている（dry-run で現状に故障がある場合も含む） |
 
 `unlock` は、削除できた／ロックが無い場合は 0、生存中プロセスのロックなどで削除を拒否した場合は 3、実行エラーは 2 です。
+
+`update-check` は、最新／新しい版の通知／off の場合は 0、リリース情報の取得に失敗した場合は 2、`auto` でダウンロードの検証に失敗して差し替えなかった場合は 3 です。JSON の `status` は `disabled`／`up_to_date`／`update_available`／`updated`／`aborted`／`error` です。
 
 JSON の `status`：
 
@@ -410,6 +423,7 @@ JSON の `status`：
 - `stale`：セクション名、日数、類似度のしきい値
 - `overflow_plan`：計画の出力先、詳細ファイル名のパターン、候補にする最小サイズ、移出候補から外すセクション（`protected_sections`）、除外キーワード（`exclude_keywords`）、保持マーカー（`keep_marker`）、許可リスト方式（`allowlist_mode` と `allow_marker`）
 - `apply.backup_directory`：バックアップの保存先（空なら `MEMORY.md` と同じフォルダ）
+- `update.mode`：`update-check` の振る舞い（`off`＝確認しない／`notify`＝新しい版を知らせるだけ（既定）／`auto`＝検証とバックアップの上で自動で差し替える）。これ以外の値は設定エラーになります
 
 `protected_sections` には、その環境で「判断に必須で、常時読み込みから外してはいけない」セクションを指定してください。一般的な例：禁止事項、安全方針、決定事項、認証・権限に関するセクション。同梱サンプルの値は一例です。空のままだと `apply` は実行を拒否し、名前が見出しと一致しない場合も `overflow-plan` と `apply` が中止します（終了コード 3）。
 
@@ -432,6 +446,27 @@ JSON の `status`：
 | Claude Code 公式ドキュメント（Memory）https://code.claude.com/docs/en/memory | 自動メモリは `MEMORY.md` の先頭 200 行または 25KB を読み込む。CLAUDE.md は 200 行未満が目安 |
 | OpenClaw 公式ドキュメント（Context）https://docs.openclaw.ai/concepts/context | 注入上限 `bootstrapMaxChars` の既定値は 20,000 文字／ファイル、全体上限 `bootstrapTotalMaxChars` は 60,000 文字。超えた分は切り詰められ、通知が付く |
 
+## 更新のしかた
+
+現在の版は `python3 memory_doctor.py --version` で確認できます。新しい版が出ているかは `python3 memory_doctor.py update-check` で確認できます。**通信するのは `update-check` だけです。** 本体の点検・移出・復元などの処理は今までどおり通信しません。
+
+更新への反応は、設定 `update.mode` で本人が選びます。
+
+| モード | 振る舞い |
+|---|---|
+| `off` | 確認しません |
+| `notify`（既定） | 新しい版があれば知らせるだけ。何もダウンロードしません |
+| `auto` | 新しい版をダウンロードし、検証（構文チェックと版番号の一致）と現在のファイルのバックアップ（`memory_doctor.py.bak-<旧版>`）をした上で差し替えます |
+
+既定では自動で上がりません。`auto` は設定で明示的に選んだ場合だけ有効です。
+
+手で上げる場合：
+
+- git で入れた人は `git pull` してください。
+- zip 等で入れた人は、新しい版の `memory_doctor.py` だけを差し替えてください。設定ファイル（`config.json`）とメモリのファイル（本体・詳細・バックアップ）は差し替えの対象ではないので、そのまま残ります。
+
+互換性：計画ファイルの形式の版（`plan_version`、現在 8）が変わらない限り、旧版で作った計画・設定・データは新しい版でそのまま使えます。形式の版が変わる場合は、変更履歴に明記します。
+
 ## バックアップと生成ファイル
 
 - 本体のバックアップ名は `MEMORY.md.bak-YYYYMMDD-HHMMSS` です。同名が既にある場合は上書きせず、末尾に連番（`-1`、`-2`…）を付けます。
@@ -448,7 +483,7 @@ JSON の `status`：
 python3 -m unittest discover -s tests -v
 ```
 
-136件の自動テストで、データ保全に関わる動作（途中失敗時に本体が変わらないこと、二重移出しないこと、保護対象が移出されないこと、唯一の写しが消えないこと、ロックの回収規則、計画と実状態の照合など）を確認しています。一覧は [docs/TESTING.md](docs/TESTING.md) にあります。
+157件の自動テストで、データ保全に関わる動作（途中失敗時に本体が変わらないこと、二重移出しないこと、保護対象が移出されないこと、唯一の写しが消えないこと、ロックの回収規則、計画と実状態の照合など）を確認しています。一覧は [docs/TESTING.md](docs/TESTING.md) にあります。
 
 ## 既知の限界
 
@@ -458,7 +493,7 @@ python3 -m unittest discover -s tests -v
 - **4字下げコードブロック**：解析には未対応です（項目の外の4字下げ行には `NOTICE` を出します）。
 - **バックアップの自動削除**：未実装です。手動で運用してください。
 - **除外語方式の割り切り**：候補から外す判定はキーワードの部分一致です。既定の除外語に当たらない否定（「〜するな」など）や、否定・必須の語を含まないルール（「本番デプロイは金曜15時まで」など）は、この方式では守れません。部分一致による過剰な除外も起きます。厳密に守りたい場合は許可リスト方式（`allowlist_mode`）を使ってください。従来方式では、計画の選択項目を人が確認してから `--yes` してください。
-- 意味を読み取っての書き換え、GitHub 連携、外部 AI の利用は入っていません。本体に残るのは題名と参照だけで、機械生成の要旨は使いません。
+- 意味を読み取っての書き換え、外部 AI の利用は入っていません。本体に残るのは題名と参照だけで、機械生成の要旨は使いません。GitHub へ接続するのは `update-check`（リリースの確認）だけで、本体の処理は通信しません。
 
 ## 変更履歴
 

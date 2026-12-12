@@ -145,6 +145,28 @@ EXIT_CONFLICT = 5
 EXIT_INTEGRITY = 6
 
 PLAN_VERSION = 8  # memory-doctor 8.3; plan JSON format unchanged
+TOOL_VERSION = "1.2.0"
+
+# Update checking.  ``update-check`` is the ONLY command in this tool
+# that touches the network: it reads the latest GitHub release and
+# compares version numbers.  What happens then is the owner's choice,
+# recorded in the configuration as update.mode:
+#   "off"    -- never check (update-check reports the setting and
+#               stops; nothing is fetched)
+#   "notify" -- report a newer release and stop (the default)
+#   "auto"   -- download the new memory_doctor.py and replace this
+#               file, after verification and a backup (see
+#               run_update_check)
+# No other command fetches anything, and no command ever updates
+# silently: the default is "notify", and "auto" must be chosen
+# explicitly in the configuration.
+UPDATE_REPO = "yonetomo113/memory-doctor"
+LATEST_RELEASE_API_URL = (
+    f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+)
+UPDATE_MODES = ("off", "notify", "auto")
+DEFAULT_UPDATE_MODE = "notify"
+TOOL_VERSION_RE = re.compile(r'^TOOL_VERSION\s*=\s*"([^"]+)"', re.MULTILINE)
 REF_MARKER = "memory-doctor-ref:"
 ID_MARKER = "memory-doctor-id:"
 # A reference comment carries the item ID plus hash fields.  The
@@ -262,6 +284,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Empty means: the same directory as the memory file itself.
         "backup_directory": "",
     },
+    "update": {
+        # How update-check reacts to a newer release (see the note
+        # at UPDATE_MODES): "off" never checks, "notify" (default)
+        # only reports, "auto" downloads and installs after
+        # verification and a backup.  Nothing updates silently.
+        "mode": DEFAULT_UPDATE_MODE,
+    },
 }
 
 
@@ -358,6 +387,29 @@ def resolve_path(value: str | Path, config_dir: Path) -> Path:
     return path
 
 
+def update_mode(config: dict[str, Any]) -> str:
+    """The configured update mode ("off" / "notify" / "auto").
+
+    An absent setting means the default ("notify").  Anything else
+    -- a non-object "update" value or an unknown mode string -- is a
+    configuration error: update behavior decides whether this program
+    may replace itself, so an ambiguous value must never be guessed
+    at."""
+    update = config.get("update", {})
+    if not isinstance(update, dict):
+        raise ValueError(
+            'configuration "update" must be an object like '
+            '{"mode": "notify"}'
+        )
+    mode = update.get("mode", DEFAULT_UPDATE_MODE)
+    if mode not in UPDATE_MODES:
+        raise ValueError(
+            f'configuration "update.mode" must be one of '
+            f'{", ".join(UPDATE_MODES)}; got {mode!r}'
+        )
+    return str(mode)
+
+
 def load_config(config_path: Optional[Path]) -> tuple[dict[str, Any], Path, Path]:
     script_dir = Path(__file__).resolve().parent
     actual_path = config_path or (script_dir / "config.json")
@@ -372,6 +424,7 @@ def load_config(config_path: Optional[Path]) -> tuple[dict[str, Any], Path, Path
     if not isinstance(user_config, dict):
         raise ValueError("configuration root must be a JSON object")
     merged = deep_merge(DEFAULT_CONFIG, user_config)
+    update_mode(merged)  # reject an invalid update.mode as a config error
     config_dir = actual_path.parent
     base_value = str(merged.get("base_dir") or "")
     if base_value:
@@ -3246,6 +3299,7 @@ def build_overflow_plan(
         "tool": "memory-doctor",
         "version": PLAN_VERSION,
         "plan_version": PLAN_VERSION,
+        "tool_version": TOOL_VERSION,
         "created_date": today.isoformat(),
         "memory_file": str(memory_path),
         "memory_display": display_path(memory_path),
@@ -7240,7 +7294,7 @@ def _unlock_refusal(parsed: Optional[dict[str, Any]]) -> Optional[str]:
 
 
 def print_check(results: list[CheckResult]) -> None:
-    print("Memory Doctor — check")
+    print(f"Memory Doctor — check (memory-doctor {TOOL_VERSION})")
     for result in results:
         if result.status == "MISSING":
             print(f"{result.status:9} {result.name}: {result.path} (missing)")
@@ -7517,12 +7571,248 @@ def parse_today(value: Optional[str]) -> date:
     return datetime.strptime(value, "%Y-%m-%d").date()
 
 
+# ---------------------------------------------------------------------
+# update-check: the only network path in this tool.
+#
+# Everything in this section exists solely for the update-check
+# command.  No other command calls any of it, and the two functions
+# that open a connection (fetch_latest_release and download_bytes)
+# import urllib locally so the separation stays auditable: the rest
+# of the program never touches the network.
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    """Parse "1.2.0" or "v1.2.0" into a tuple of ints.
+
+    Raises ValueError for anything that is not dot-separated
+    numbers."""
+    cleaned = str(text).strip()
+    if cleaned.startswith(("v", "V")):
+        cleaned = cleaned[1:]
+    parts = cleaned.split(".")
+    if not parts or any(not part.isdigit() for part in parts):
+        raise ValueError(f"not a version number: {text!r}")
+    return tuple(int(part) for part in parts)
+
+
+def version_is_newer(candidate: str, current: str) -> bool:
+    """True when ``candidate`` is a strictly newer version than
+    ``current``.  Missing components count as 0 ("1.2" == "1.2.0")."""
+    new = parse_version(candidate)
+    old = parse_version(current)
+    width = max(len(new), len(old))
+    new += (0,) * (width - len(new))
+    old += (0,) * (width - len(old))
+    return new > old
+
+
+def fetch_latest_release() -> dict[str, Any]:
+    """GET the latest-release record from the GitHub API.
+
+    One of the only two network calls in this program (see the
+    section header); used solely by update-check."""
+    import urllib.request
+
+    request = urllib.request.Request(
+        LATEST_RELEASE_API_URL,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"memory-doctor/{TOOL_VERSION}",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def download_bytes(url: str) -> bytes:
+    """GET ``url`` and return the response body.  The second of the
+    only two network calls in this program; used solely by
+    update-check in "auto" mode."""
+    import urllib.request
+
+    request = urllib.request.Request(
+        url, headers={"User-Agent": f"memory-doctor/{TOOL_VERSION}"}
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read()
+
+
+def release_script_url(release: dict[str, Any]) -> str:
+    """Where to download memory_doctor.py for a release: the
+    release's own asset when one is attached, otherwise the raw file
+    at the release tag."""
+    for asset in release.get("assets") or []:
+        if asset.get("name") == "memory_doctor.py" and asset.get(
+            "browser_download_url"
+        ):
+            return str(asset["browser_download_url"])
+    tag = str(release.get("tag_name") or "")
+    return (
+        f"https://raw.githubusercontent.com/{UPDATE_REPO}/{tag}"
+        "/memory_doctor.py"
+    )
+
+
+def extract_tool_version(source: str) -> Optional[str]:
+    """The TOOL_VERSION a downloaded memory_doctor.py declares, or
+    None when it declares none."""
+    match = TOOL_VERSION_RE.search(source)
+    return match.group(1) if match else None
+
+
+def run_update_check(
+    config: dict[str, Any],
+    *,
+    fetch_latest: Any = None,
+    download: Any = None,
+    target_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Run the update check and return a report dictionary.
+
+    ``fetch_latest`` and ``download`` are the network seams: tests
+    pass stubs, so the test suite never touches the network.  The
+    report's "status" is one of "disabled" (mode off; nothing was
+    fetched), "up_to_date", "update_available" (notify mode),
+    "updated" (auto mode; the file was replaced), "aborted" (auto
+    mode; the download failed verification and nothing was changed),
+    or "error" (the release information could not be fetched or
+    parsed, or the download itself failed).
+
+    In auto mode the replacement happens only after every check
+    passes: the download must decode as UTF-8, compile as Python,
+    and declare a TOOL_VERSION equal to the latest release version.
+    The current file is then copied to
+    ``memory_doctor.py.bak-<old version>`` next to itself before the
+    new file is written atomically.  Any failure before that point
+    leaves the installed file untouched."""
+    mode = update_mode(config)
+    report: dict[str, Any] = {"tool_version": TOOL_VERSION, "mode": mode}
+    if mode == "off":
+        report["status"] = "disabled"
+        report["message"] = (
+            'update.mode is "off": no update check was performed '
+            "and nothing was fetched."
+        )
+        return report
+
+    fetch = fetch_latest if fetch_latest is not None else fetch_latest_release
+    try:
+        release = fetch()
+    except Exception as exc:  # network failure is a report, not a crash
+        report["status"] = "error"
+        report["message"] = (
+            f"could not fetch the latest release information: {exc}"
+        )
+        return report
+    tag = str(release.get("tag_name") or "")
+    try:
+        latest = ".".join(str(part) for part in parse_version(tag))
+    except ValueError:
+        report["status"] = "error"
+        report["message"] = (
+            f"could not parse the latest release tag: {tag!r}"
+        )
+        return report
+    report["latest_version"] = latest
+    report["release_url"] = str(
+        release.get("html_url")
+        or f"https://github.com/{UPDATE_REPO}/releases/tag/{tag}"
+    )
+    if not version_is_newer(latest, TOOL_VERSION):
+        report["status"] = "up_to_date"
+        report["message"] = (
+            f"memory-doctor {TOOL_VERSION} is the latest release."
+        )
+        return report
+    if mode == "notify":
+        report["status"] = "update_available"
+        report["message"] = (
+            f"memory-doctor {latest} is available "
+            f"(installed: {TOOL_VERSION}). Nothing was downloaded "
+            "or changed; see the release page to update."
+        )
+        return report
+
+    # mode == "auto": download, verify, back up, then replace.
+    get = download if download is not None else download_bytes
+    url = release_script_url(release)
+    report["download_url"] = url
+    try:
+        data = get(url)
+    except Exception as exc:  # a failed download changes nothing
+        report["status"] = "error"
+        report["message"] = f"could not download {url}: {exc}"
+        return report
+    try:
+        source = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        report["status"] = "aborted"
+        report["message"] = (
+            f"the downloaded file is not valid UTF-8 ({exc}); "
+            "nothing was changed."
+        )
+        return report
+    try:
+        compile(source, "memory_doctor.py", "exec")
+    except SyntaxError as exc:
+        report["status"] = "aborted"
+        report["message"] = (
+            f"the downloaded file failed the Python syntax check "
+            f"({exc}); nothing was changed."
+        )
+        return report
+    declared = extract_tool_version(source)
+    if declared != latest:
+        report["status"] = "aborted"
+        report["message"] = (
+            f"the downloaded file declares TOOL_VERSION {declared!r} "
+            f"but the latest release is {latest}; refusing to "
+            "install it. Nothing was changed."
+        )
+        return report
+    target = (
+        Path(target_path)
+        if target_path is not None
+        else Path(__file__).resolve()
+    )
+    backup = target.with_name(f"{target.name}.bak-{TOOL_VERSION}")
+    current = target.read_bytes() if target.exists() else b""
+    atomic_write_bytes(backup, current)
+    atomic_write_bytes(target, data)
+    report["status"] = "updated"
+    report["backup_path"] = str(backup)
+    report["installed_sha256"] = sha256_hex(data)
+    report["message"] = (
+        f"updated memory-doctor {TOOL_VERSION} -> {latest}. "
+        f"The previous file was kept at {backup}."
+    )
+    return report
+
+
+def print_update_check(report: dict[str, Any]) -> None:
+    print("Memory Doctor — update-check")
+    print(f"Installed version: {report['tool_version']}")
+    print(f"Update mode: {report['mode']}")
+    if report.get("latest_version"):
+        print(f"Latest release: {report['latest_version']}")
+    if report.get("release_url"):
+        print(f"Release page: {report['release_url']}")
+    if report.get("backup_path"):
+        print(f"Backup of the previous file: {report['backup_path']}")
+    print(str(report.get("message", "")))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="memory-doctor",
         description="Inspect file-based agent memory and move overflow detail out of it.",
     )
     parser.add_argument("--config", type=Path, help="path to config JSON")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"memory-doctor {TOOL_VERSION}",
+    )
     parser.add_argument(
         "--today",
         help="override today's date for stale/overflow-plan (YYYY-MM-DD)",
@@ -7704,6 +7994,16 @@ def build_parser() -> argparse.ArgumentParser:
         "process in this environment (only together with --yes)",
     )
     unlock_parser.add_argument("--json", action="store_true", help="emit JSON")
+
+    update_parser = subparsers.add_parser(
+        "update-check",
+        help="check GitHub for a newer memory-doctor release (the "
+        "only command that uses the network). What happens then "
+        "follows update.mode: \"off\" does not check, \"notify\" "
+        "(default) only reports, \"auto\" downloads and installs "
+        "after verification and a backup",
+    )
+    update_parser.add_argument("--json", action="store_true", help="emit JSON")
     return parser
 
 
@@ -7749,6 +8049,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             if args.json:
                 payload = {
                     "version": PLAN_VERSION,
+                    "tool_version": TOOL_VERSION,
                     "config": str(config_path),
                     "results": [
                         asdict(result)
@@ -7765,6 +8066,23 @@ def main(argv: Optional[list[str]] = None) -> int:
             else:
                 print_check(results)
             return check_exit_code(results)
+
+        if args.command == "update-check":
+            report = run_update_check(config)
+            if args.json:
+                payload = {
+                    "version": PLAN_VERSION,
+                    "tool_version": TOOL_VERSION,
+                    **report,
+                }
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print_update_check(report)
+            if report["status"] == "error":
+                return EXIT_ERROR
+            if report["status"] == "aborted":
+                return EXIT_ABORTED
+            return EXIT_OK
 
         if args.command == "apply":
             try:

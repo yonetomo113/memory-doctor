@@ -3361,6 +3361,232 @@ class MemoryDoctorTests(unittest.TestCase):
         with self.assertRaises(memory_doctor.AbortError):
             memory_doctor.run_repair(config2, self.root, yes=True, now=NOW)
 
+    # -- 1.2.0: version display and update-check -----------------------------------
+    def test_version_flag(self):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            with self.assertRaises(SystemExit) as caught:
+                memory_doctor.main(["--version"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertIn(memory_doctor.TOOL_VERSION, buffer.getvalue())
+        self.assertEqual(memory_doctor.TOOL_VERSION, "1.2.0")
+
+    def test_check_json_and_plan_carry_tool_version(self):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            memory_doctor.main(
+                ["--config", str(self.config_path), "check", "--json"]
+            )
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(payload["tool_version"], "1.2.0")
+        self.assertEqual(payload["version"], memory_doctor.PLAN_VERSION)
+        _plan_path, plan = self.make_plan()
+        self.assertEqual(plan["tool_version"], "1.2.0")
+        self.assertEqual(plan["plan_version"], memory_doctor.PLAN_VERSION)
+
+    def test_update_mode_defaults_and_validation(self):
+        self.assertEqual(memory_doctor.update_mode({}), "notify")
+        self.assertEqual(
+            memory_doctor.update_mode({"update": {"mode": "auto"}}), "auto"
+        )
+        self.assertEqual(
+            memory_doctor.update_mode({"update": {"mode": "off"}}), "off"
+        )
+        self.assertEqual(memory_doctor.update_mode({"update": {}}), "notify")
+        with self.assertRaises(ValueError):
+            memory_doctor.update_mode({"update": {"mode": "sometimes"}})
+        with self.assertRaises(ValueError):
+            memory_doctor.update_mode({"update": "auto"})
+        # Through load_config, an invalid mode is a configuration
+        # error, and the CLI surfaces it as exit code 2.
+        bad_path = self.root / "bad-config.json"
+        bad_path.write_text(
+            json.dumps({"update": {"mode": "sometimes"}}), encoding="utf-8"
+        )
+        with self.assertRaises(ValueError):
+            memory_doctor.load_config(bad_path)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = memory_doctor.main(
+                ["--config", str(bad_path), "update-check"]
+            )
+        self.assertEqual(code, memory_doctor.EXIT_ERROR)
+        self.assertIn("update.mode", stderr.getvalue())
+
+    def test_version_comparison(self):
+        self.assertTrue(memory_doctor.version_is_newer("1.2.1", "1.2.0"))
+        self.assertTrue(memory_doctor.version_is_newer("v1.3", "1.2.9"))
+        self.assertTrue(memory_doctor.version_is_newer("2.0.0", "1.9.9"))
+        self.assertFalse(memory_doctor.version_is_newer("1.2.0", "1.2.0"))
+        self.assertFalse(memory_doctor.version_is_newer("1.2", "1.2.0"))
+        self.assertFalse(memory_doctor.version_is_newer("1.9.9", "1.10.0"))
+        self.assertEqual(memory_doctor.parse_version("v0.10.2"), (0, 10, 2))
+        with self.assertRaises(ValueError):
+            memory_doctor.parse_version("latest")
+        with self.assertRaises(ValueError):
+            memory_doctor.parse_version("1.2.x")
+
+    def _release(self, tag):
+        return {
+            "tag_name": tag,
+            "html_url": f"https://example.invalid/releases/{tag}",
+            "assets": [],
+        }
+
+    def test_update_check_off_never_fetches(self):
+        def forbidden_fetch():
+            raise AssertionError("fetch must not be called in off mode")
+
+        report = memory_doctor.run_update_check(
+            {"update": {"mode": "off"}}, fetch_latest=forbidden_fetch
+        )
+        self.assertEqual(report["status"], "disabled")
+        self.assertEqual(report["mode"], "off")
+
+    def test_update_check_notify_reports_available(self):
+        def forbidden_download(url):
+            raise AssertionError("notify mode must not download")
+
+        report = memory_doctor.run_update_check(
+            {"update": {"mode": "notify"}},
+            fetch_latest=lambda: self._release("v9.9.9"),
+            download=forbidden_download,
+        )
+        self.assertEqual(report["status"], "update_available")
+        self.assertEqual(report["latest_version"], "9.9.9")
+        self.assertIn("9.9.9", report["release_url"])
+
+    def test_update_check_up_to_date(self):
+        tag = f"v{memory_doctor.TOOL_VERSION}"
+        report = memory_doctor.run_update_check(
+            {}, fetch_latest=lambda: self._release(tag)
+        )
+        self.assertEqual(report["status"], "up_to_date")
+        self.assertEqual(report["mode"], "notify")  # default mode
+
+    def test_update_check_fetch_failure_is_error(self):
+        def failing_fetch():
+            raise OSError("network unreachable")
+
+        report = memory_doctor.run_update_check(
+            {}, fetch_latest=failing_fetch
+        )
+        self.assertEqual(report["status"], "error")
+        self.assertIn("network unreachable", report["message"])
+
+    def _auto_target(self):
+        target = self.root / "memory_doctor.py"
+        target.write_text(
+            f'TOOL_VERSION = "{memory_doctor.TOOL_VERSION}"\n# old build\n',
+            encoding="utf-8",
+        )
+        return target
+
+    def test_update_check_auto_installs_verified_download(self):
+        target = self._auto_target()
+        new_source = 'TOOL_VERSION = "9.9.9"\n\n\ndef placeholder():\n    return 1\n'
+        seen_urls = []
+
+        def fake_download(url):
+            seen_urls.append(url)
+            return new_source.encode("utf-8")
+
+        report = memory_doctor.run_update_check(
+            {"update": {"mode": "auto"}},
+            fetch_latest=lambda: self._release("v9.9.9"),
+            download=fake_download,
+            target_path=target,
+        )
+        self.assertEqual(report["status"], "updated")
+        self.assertEqual(
+            target.read_text(encoding="utf-8"), new_source
+        )
+        backup = self.root / f"memory_doctor.py.bak-{memory_doctor.TOOL_VERSION}"
+        self.assertTrue(backup.is_file())
+        self.assertIn("# old build", backup.read_text(encoding="utf-8"))
+        self.assertEqual(
+            report["installed_sha256"],
+            memory_doctor.sha256_hex(new_source.encode("utf-8")),
+        )
+        # No asset attached -> the raw file at the tag is the source.
+        self.assertIn("v9.9.9", seen_urls[0])
+
+    def test_update_check_auto_prefers_release_asset(self):
+        target = self._auto_target()
+        release = self._release("v9.9.9")
+        release["assets"] = [
+            {
+                "name": "memory_doctor.py",
+                "browser_download_url": "https://example.invalid/dl/memory_doctor.py",
+            }
+        ]
+        new_source = 'TOOL_VERSION = "9.9.9"\n'
+        seen_urls = []
+
+        def fake_download(url):
+            seen_urls.append(url)
+            return new_source.encode("utf-8")
+
+        report = memory_doctor.run_update_check(
+            {"update": {"mode": "auto"}},
+            fetch_latest=lambda: release,
+            download=fake_download,
+            target_path=target,
+        )
+        self.assertEqual(report["status"], "updated")
+        self.assertEqual(
+            seen_urls, ["https://example.invalid/dl/memory_doctor.py"]
+        )
+
+    def test_update_check_auto_aborts_on_version_mismatch(self):
+        target = self._auto_target()
+        before = target.read_bytes()
+        wrong_source = 'TOOL_VERSION = "8.8.8"\n'
+        report = memory_doctor.run_update_check(
+            {"update": {"mode": "auto"}},
+            fetch_latest=lambda: self._release("v9.9.9"),
+            download=lambda url: wrong_source.encode("utf-8"),
+            target_path=target,
+        )
+        self.assertEqual(report["status"], "aborted")
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(
+            list(self.root.glob("memory_doctor.py.bak-*")), []
+        )
+
+    def test_update_check_auto_aborts_on_syntax_error(self):
+        target = self._auto_target()
+        before = target.read_bytes()
+        broken = 'TOOL_VERSION = "9.9.9"\ndef broken(:\n'
+        report = memory_doctor.run_update_check(
+            {"update": {"mode": "auto"}},
+            fetch_latest=lambda: self._release("v9.9.9"),
+            download=lambda url: broken.encode("utf-8"),
+            target_path=target,
+        )
+        self.assertEqual(report["status"], "aborted")
+        self.assertIn("syntax", report["message"])
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(
+            list(self.root.glob("memory_doctor.py.bak-*")), []
+        )
+
+    def test_update_check_cli_notify(self):
+        with mock.patch.object(
+            memory_doctor,
+            "fetch_latest_release",
+            lambda: self._release("v9.9.9"),
+        ):
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                code = memory_doctor.main(
+                    ["--config", str(self.config_path), "update-check"]
+                )
+        self.assertEqual(code, memory_doctor.EXIT_OK)
+        output = buffer.getvalue()
+        self.assertIn("9.9.9", output)
+        self.assertIn("notify", output)
+
 
 if __name__ == "__main__":
     unittest.main()
