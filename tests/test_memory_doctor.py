@@ -1,5 +1,7 @@
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -212,9 +214,12 @@ class MemoryDoctorTests(unittest.TestCase):
         candidates, warnings = memory_doctor.run_stale(MEMORY_TEXT, self.config, TODAY)
         self.assertEqual(warnings, [])
         reasons = "\n".join(candidate.reason for candidate in candidates)
-        self.assertIn("現在の問題セクションの基準日", reasons)
-        self.assertIn("期限セクションの最終日", reasons)
-        self.assertIn("解決済みセクション", reasons)
+        # v1.1: stale reasons are English, like the rest of the
+        # tool's output (they were Japanese until 1.0.0).
+        self.assertIn("current-problems section's reference date", reasons)
+        self.assertIn("deadlines section", reasons)
+        self.assertIn("has passed", reasons)
+        self.assertIn("resolved section", reasons)
 
     def test_stale_warns_when_section_missing(self):
         text = "# MEMORY.md\n\n## 現在の問題（2026-12-01 時点）\n- 何か問題\n"
@@ -222,6 +227,76 @@ class MemoryDoctorTests(unittest.TestCase):
         joined = "\n".join(warnings)
         self.assertIn("期限", joined)
         self.assertIn("解決済み", joined)
+
+    def test_stale_muse_preset_matches_standard_layout(self):
+        # The standard Muse memory layout (Facts / Preferences /
+        # Commitments) has none of the built-in default headings, so
+        # without the preset stale finds nothing there.
+        text = (
+            "# MEMORY.md\n\n"
+            "## Facts (as of 2026-10-01)\n"
+            "- The import pipeline runs on the second server.\n\n"
+            "## Preferences\n"
+            "- Concise reports.\n\n"
+            "## Commitments\n"
+            "- 2026-10-05: renew the hosting contract\n"
+            "- 2027-01-25: future review date\n"
+        )
+        config = {
+            "stale": {
+                "preset": "muse",
+                "section_max_age_days": 30,
+                "item_max_age_days": 30,
+                "similarity_threshold": 0.70,
+            }
+        }
+        candidates, warnings = memory_doctor.run_stale(text, config, TODAY)
+        reasons = "\n".join(candidate.reason for candidate in candidates)
+        self.assertIn("current-problems section's reference date", reasons)
+        self.assertIn("deadlines section", reasons)
+        self.assertIn("has passed", reasons)
+        # Facts and Commitments were found; only the resolved role
+        # has no counterpart in this layout and warns.
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("Resolved", warnings[0])
+
+    def test_stale_preset_keeps_configured_headings_working(self):
+        config = copy.deepcopy(self.config)
+        config["stale"]["preset"] = "muse"
+        candidates, warnings = memory_doctor.run_stale(
+            MEMORY_TEXT, config, TODAY
+        )
+        baseline, baseline_warnings = memory_doctor.run_stale(
+            MEMORY_TEXT, self.config, TODAY
+        )
+        self.assertEqual(warnings, baseline_warnings)
+        self.assertEqual(len(candidates), len(baseline))
+
+    def test_stale_unknown_preset_is_rejected(self):
+        config = {"stale": {"preset": "no-such-preset"}}
+        with self.assertRaises(ValueError):
+            memory_doctor.run_stale(MEMORY_TEXT, config, TODAY)
+
+    def test_stale_heading_list_and_empty_list(self):
+        config = copy.deepcopy(self.config)
+        # A list is tried in order; the missing first name is fine.
+        config["stale"]["current_problems_heading"] = ["存在しない見出し", "現在の問題"]
+        candidates, warnings = memory_doctor.run_stale(
+            MEMORY_TEXT, config, TODAY
+        )
+        self.assertEqual(warnings, [])
+        self.assertTrue(candidates)
+        # An empty list disables the role's checks without a warning.
+        config["stale"] = {
+            "current_problems_heading": [],
+            "resolved_heading": [],
+            "deadlines_heading": [],
+        }
+        candidates, warnings = memory_doctor.run_stale(
+            MEMORY_TEXT, config, TODAY
+        )
+        self.assertEqual(candidates, [])
+        self.assertEqual(warnings, [])
 
     # -- plan --------------------------------------------------------------
     def test_plan_is_json_bound_to_hash_and_does_not_modify(self):
@@ -846,6 +921,86 @@ class MemoryDoctorTests(unittest.TestCase):
         self.assertEqual(self.apply_cli(plan_path, "--yes"), 1)
         self.assertEqual(self.backups(), [])
         self.assertFalse(self.detail_path.exists())
+
+    def test_default_minimum_item_bytes_actually_shrinks(self):
+        # The reference line left behind is roughly 300 bytes, so the
+        # old default of 200 admitted items that could never shrink
+        # the file.  The built-in default is now 400.
+        self.assertEqual(
+            memory_doctor.DEFAULT_CONFIG["overflow_plan"]["minimum_item_bytes"],
+            400,
+        )
+        body = "移出の閾値を確認するための説明です。" * 6
+        item_line = f"- 中規模の項目：{body}"
+        item_bytes = len((item_line + "\n").encode("utf-8"))
+        self.assertTrue(200 < item_bytes < 400)
+        text = f"# MEMORY.md\n\n## 事業\n{item_line}\n"
+        self.memory_path.write_text(text, encoding="utf-8")
+        config = copy.deepcopy(self.config)
+        config["files"][0]["budget_bytes"] = 100
+        config["overflow_plan"]["protected_sections"] = []
+        # With an explicit 200 the item is a candidate and is moved.
+        config["overflow_plan"]["minimum_item_bytes"] = 200
+        _plan_path, plan = self.make_plan(config=config, text=text)
+        self.assertEqual(len(plan["items"]), 1)
+        # With the key absent, the built-in default (400) applies and
+        # the same item is below the minimum.
+        del config["overflow_plan"]["minimum_item_bytes"]
+        _plan_path, plan = self.make_plan(config=config, text=text)
+        self.assertEqual(plan["items"], [])
+        self.assertTrue(plan["no_candidates"])
+
+    def test_no_candidates_plan_explains_why(self):
+        text = (
+            "# MEMORY.md\n\n## 絶対ルール\n"
+            "- 大きなルール項目：このセクションは保護対象です。説明文を長く書いて移出候補になる分量を確保します。追加の説明を重ねて、保護セクションの項目は予算超過でも移出されないことを確認するための文章をここに書きます。\n"
+            "\n## 事業\n"
+            "- 小さな項目：短い記録です。\n"
+        )
+        self.memory_path.write_text(text, encoding="utf-8")
+        config = copy.deepcopy(self.config)
+        config["files"][0]["budget_bytes"] = 100
+        config["overflow_plan"]["protected_sections"] = ["絶対ルール"]
+        config["overflow_plan"]["minimum_item_bytes"] = 400
+        self.config_path.write_text(
+            json.dumps(config, ensure_ascii=False), encoding="utf-8"
+        )
+        _plan_path, plan = self.make_plan(config=config, text=text)
+        self.assertEqual(plan["items"], [])
+        self.assertTrue(plan["no_candidates"])
+        joined = "\n".join(plan["warnings"])
+        self.assertIn("no items were selected", joined)
+        self.assertIn("protected section: 1", joined)
+        self.assertIn("below minimum_item_bytes (400 bytes)", joined)
+
+    def test_plan_items_include_selection_reason(self):
+        _plan_path, plan = self.make_plan()
+        self.assertEqual(len(plan["items"]), 2)
+        for entry in plan["items"]:
+            self.assertIn("largest-saving order", entry["selection_reason"])
+            self.assertIn("rank", entry["selection_reason"])
+            self.assertIn(
+                f"saves {entry['estimated_saving_bytes']} bytes",
+                entry["selection_reason"],
+            )
+        ranks = {
+            entry["selection_reason"].split("rank ")[1].split(" ")[0]
+            for entry in plan["items"]
+        }
+        self.assertEqual(ranks, {"1", "2"})
+
+    def test_overflow_plan_cli_prints_selection_reasons(self):
+        output = self.root / "reason-plan.json"
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = memory_doctor.main(
+                ["--config", str(self.config_path), "--today", "2026-12-09",
+                 "overflow-plan", "--output", str(output)]
+            )
+        self.assertEqual(code, 0)
+        printed = stdout.getvalue()
+        self.assertIn("Items selected: 2", printed)
+        self.assertIn("largest-saving order", printed)
 
     def test_plan_output_collision_with_memory_is_refused(self):
         before = self.memory_path.read_bytes()

@@ -244,7 +244,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "overflow_plan": {
         "output": "reports/overflow-plan-{date}.json",
         "target_file_pattern": "memory_detail_{date}.md",
-        "minimum_item_bytes": 200,
+        # The reference line that replaces a moved item (title, detail
+        # path, item ID and two 64-character hashes) is roughly 300
+        # bytes long -- 311 bytes in one measured layout -- so an item
+        # at or below that size cannot shrink the memory file at all.
+        # The default of 400 leaves a real margin over the reference
+        # line, so every planned move actually saves space.
+        "minimum_item_bytes": 400,
         "protected_sections": ["オーナー", "メモリ運用ルール", "絶対ルール"],
         "exclude_keywords": list(DEFAULT_EXCLUDE_KEYWORDS),
         "keep_marker": DEFAULT_KEEP_MARKER,
@@ -899,6 +905,10 @@ class OverflowCandidate:
     original: str
     content_hash: str = ""
     raw_hash: str = ""
+    # Why this candidate was chosen, in words a reviewer can check:
+    # filled in by compute_overflow for the selected candidates and
+    # copied into the plan document.  Empty for unselected candidates.
+    selection_reason: str = ""
 
 
 @dataclass
@@ -913,6 +923,11 @@ class OverflowComputation:
     target_path: Path
     target_display: str
     fence_unbalanced: bool = False
+    # Items that were not even candidates, counted by cause, so a
+    # plan that selects nothing can explain why (see
+    # no_selection_explanation).
+    below_minimum_count: int = 0
+    no_saving_count: int = 0
 
 
 @dataclass
@@ -2627,17 +2642,82 @@ def find_section(sections: list[Section], heading: str) -> Optional[Section]:
     return None
 
 
+# Heading fallbacks for known memory layouts, selected with the
+# stale configuration's "preset" key.  The standard Muse memory
+# layout (Facts / Preferences / Commitments) has no sections named
+# 現在の問題 / 期限 / 解決済み, so with the built-in defaults alone
+# stale silently checked nothing there -- it only printed "section
+# not found" warnings.  A preset adds the layout's headings as
+# fallbacks: the configured heading is tried first, then the preset's,
+# and the first one present in the file wins.  An unknown preset name
+# is a configuration error, not a silent no-op.
+STALE_PRESETS: dict[str, dict[str, list[str]]] = {
+    "muse": {
+        "current_problems_heading": ["Facts"],
+        "deadlines_heading": ["Commitments"],
+        "resolved_heading": ["Resolved"],
+    },
+}
+
+
+def stale_heading_candidates(
+    value: Any, fallbacks: list[str]
+) -> list[str]:
+    """The heading names to try for one stale role, in order: the
+    configured value (a single name, or a list of names), then any
+    preset fallbacks not already listed.  An empty result disables
+    that role's checks without a warning."""
+    if value is None:
+        names: list[str] = []
+    elif isinstance(value, (list, tuple)):
+        names = [str(entry) for entry in value]
+    else:
+        names = [str(value)]
+    for name in fallbacks:
+        if name not in names:
+            names.append(name)
+    return [name for name in names if name]
+
+
+def find_section_any(
+    sections: list[Section], headings: list[str]
+) -> Optional[Section]:
+    """The first section matching any of the candidate headings."""
+    for heading in headings:
+        section = find_section(sections, heading)
+        if section is not None:
+            return section
+    return None
+
+
 def run_stale(
     text: str, config: dict[str, Any], today: date
 ) -> tuple[list[StaleCandidate], list[str]]:
     """Return (candidates, warnings).  A configured section that is not
     found produces a warning instead of silently skipping its checks."""
     stale_config = config.get("stale", {})
-    current_heading = str(
-        stale_config.get("current_problems_heading", "現在の問題")
+    preset_name = stale_config.get("preset")
+    if preset_name is None:
+        preset: dict[str, list[str]] = {}
+    elif isinstance(preset_name, str) and preset_name in STALE_PRESETS:
+        preset = STALE_PRESETS[preset_name]
+    else:
+        raise ValueError(
+            f"unknown stale preset: {preset_name!r} "
+            f"(available presets: {', '.join(sorted(STALE_PRESETS))})"
+        )
+    current_headings = stale_heading_candidates(
+        stale_config.get("current_problems_heading", "現在の問題"),
+        preset.get("current_problems_heading", []),
     )
-    resolved_heading = str(stale_config.get("resolved_heading", "解決済み"))
-    deadlines_heading = str(stale_config.get("deadlines_heading", "期限"))
+    resolved_headings = stale_heading_candidates(
+        stale_config.get("resolved_heading", "解決済み"),
+        preset.get("resolved_heading", []),
+    )
+    deadlines_headings = stale_heading_candidates(
+        stale_config.get("deadlines_heading", "期限"),
+        preset.get("deadlines_heading", []),
+    )
     section_max_age = int(stale_config.get("section_max_age_days", 30))
     item_max_age = int(stale_config.get("item_max_age_days", 30))
     similarity_threshold = float(stale_config.get("similarity_threshold", 0.70))
@@ -2655,13 +2735,14 @@ def run_stale(
                 StaleCandidate(section, line_number, item_text, reason)
             )
 
-    current_section = find_section(sections, current_heading)
-    if current_section is None:
+    current_section = find_section_any(sections, current_headings)
+    if current_section is None and current_headings:
         warnings.append(
-            f"セクション「{current_heading}」が見つかりません。"
-            "現在の問題に関する判定をスキップしました"
+            "no current-problems section found (looked for: "
+            f"{', '.join(current_headings)}); current-problems "
+            "checks were skipped"
         )
-    else:
+    elif current_section is not None:
         heading_dates = extract_dates(current_section.raw_title)
         if heading_dates:
             age = (today - max(heading_dates)).days
@@ -2671,8 +2752,9 @@ def run_stale(
                     current_section.title,
                     current_section.line_number,
                     (
-                        f"現在の問題セクションの基準日が{age}日前で、"
-                        f"設定した上限{section_max_age}日を超えています"
+                        "the current-problems section's reference "
+                        f"date is {age} days old, over the configured "
+                        f"limit of {section_max_age} days"
                     ),
                 )
 
@@ -2687,18 +2769,20 @@ def run_stale(
                         item.section,
                         item.line_number,
                         (
-                            f"現在の問題に残っていますが、最新の明示日付が"
-                            f"{age}日前（上限{item_max_age}日）です"
+                            "still listed under current problems, "
+                            "but its newest explicit date is "
+                            f"{age} days old (limit {item_max_age} days)"
                         ),
                     )
 
-    deadlines_section = find_section(sections, deadlines_heading)
-    if deadlines_section is None:
+    deadlines_section = find_section_any(sections, deadlines_headings)
+    if deadlines_section is None and deadlines_headings:
         warnings.append(
-            f"セクション「{deadlines_heading}」が見つかりません。"
-            "期限切れの判定をスキップしました"
+            "no deadlines section found (looked for: "
+            f"{', '.join(deadlines_headings)}); deadline checks "
+            "were skipped"
         )
-    else:
+    elif deadlines_section is not None:
         for item in parse_items(deadlines_section):
             dates = extract_dates(item.text)
             if dates and max(dates) < today:
@@ -2706,14 +2790,16 @@ def run_stale(
                     item.text,
                     item.section,
                     item.line_number,
-                    f"期限セクションの最終日 {max(dates).isoformat()} が過ぎています",
+                    "the item's last date in the deadlines section, "
+                    f"{max(dates).isoformat()}, has passed",
                 )
 
-    resolved_section = find_section(sections, resolved_heading)
-    if resolved_section is None:
+    resolved_section = find_section_any(sections, resolved_headings)
+    if resolved_section is None and resolved_headings:
         warnings.append(
-            f"セクション「{resolved_heading}」が見つかりません。"
-            "解決済みとの重複判定をスキップしました"
+            "no resolved section found (looked for: "
+            f"{', '.join(resolved_headings)}); duplicate checks "
+            "against resolved items were skipped"
         )
     if current_section is not None and resolved_section is not None:
         resolved_items = parse_items(resolved_section)
@@ -2735,9 +2821,10 @@ def run_stale(
                     item.section,
                     item.line_number,
                     (
-                        "解決済みセクションの項目"
-                        f"（{best_item.line_number}行目）と主題の類似度が高く"
-                        f"（{best_score:.2f}）、重複している可能性があります"
+                        "a similar item appears in the resolved "
+                        f"section (line {best_item.line_number}, "
+                        f"subject similarity {best_score:.2f}); it "
+                        "may already be resolved"
                     ),
                 )
 
@@ -2963,7 +3050,7 @@ def compute_overflow(
     others are excluded."""
     budget = memory_budget(config, config_dir)
     plan_config = config.get("overflow_plan", {})
-    minimum_item_bytes = int(plan_config.get("minimum_item_bytes", 200))
+    minimum_item_bytes = int(plan_config.get("minimum_item_bytes", 400))
     ctx = protection_context(config)
     target_pattern = str(
         plan_config.get("target_file_pattern", "memory_detail_{date}.md")
@@ -2995,18 +3082,25 @@ def compute_overflow(
     excluded: list[ExcludedItem] = []
     warnings: list[str] = []
     warnings.extend(indented_code_warnings(text))
+    below_minimum_count = 0
+    no_saving_count = 0
     for item in all_items(sections):
         reason = exclusion_reason(item, ctx)
         if reason is not None:
             excluded.append(ExcludedItem(item.section, item.line_number, reason))
             if item.parse_warning:
                 warnings.append(
-                    f"line {item.line_number} [{item.section}]: コードブロックの"
-                    "対応が取れていないため、移出候補から外しました"
+                    f"line {item.line_number} [{item.section}]: excluded "
+                    "from the move candidates because the item's code "
+                    "fence is unbalanced"
                 )
             continue
         if item.byte_length < minimum_item_bytes:
-            continue  # too small to be worth listing as excluded
+            # Too small to be worth listing as excluded, but counted:
+            # a plan that ends up selecting nothing reports how many
+            # items were skipped for this reason.
+            below_minimum_count += 1
+            continue
         replacement = replacement_line(
             item.title,
             target_display,
@@ -3032,6 +3126,10 @@ def compute_overflow(
                     raw_hash=item.raw_hash,
                 )
             )
+        else:
+            # The reference line left behind would not be shorter
+            # than the item itself, so moving it saves nothing.
+            no_saving_count += 1
     candidates.sort(
         key=lambda candidate: (
             -candidate.estimated_saving_bytes,
@@ -3047,6 +3145,16 @@ def compute_overflow(
                 break
             selected.append(candidate)
             projected -= candidate.estimated_saving_bytes
+    for rank, candidate in enumerate(selected, start=1):
+        candidate.selection_reason = (
+            "selected in largest-saving order "
+            f"(rank {rank} of {len(candidates)} movable "
+            f"candidate(s)): moving it saves "
+            f"{candidate.estimated_saving_bytes} bytes "
+            f"({candidate.original_bytes} -> "
+            f"{candidate.replacement_bytes} bytes), needed to bring "
+            f"the projected size within the {budget}-byte budget"
+        )
 
     return OverflowComputation(
         candidates=candidates,
@@ -3059,6 +3167,52 @@ def compute_overflow(
         target_path=target_path,
         target_display=target_display,
         fence_unbalanced=has_unbalanced_fence(text),
+        below_minimum_count=below_minimum_count,
+        no_saving_count=no_saving_count,
+    )
+
+
+def no_selection_explanation(
+    comp: OverflowComputation, minimum_item_bytes: int
+) -> str:
+    """Why a plan selected nothing although the file is over budget,
+    as one warning line.  A bare exit code leaves the user guessing
+    which knob to turn; this names the causes with counts, so the
+    next step (lower minimum_item_bytes, raise the budget, or relax
+    the protection settings) is visible."""
+    causes: list[str] = []
+    if comp.excluded:
+        by_reason: dict[str, int] = {}
+        for entry in comp.excluded:
+            by_reason[entry.reason] = by_reason.get(entry.reason, 0) + 1
+        breakdown = ", ".join(
+            f"{reason}: {count}"
+            for reason, count in sorted(by_reason.items())
+        )
+        causes.append(
+            f"{len(comp.excluded)} item(s) are excluded by the "
+            f"protection settings ({breakdown})"
+        )
+    if comp.below_minimum_count:
+        causes.append(
+            f"{comp.below_minimum_count} item(s) are below "
+            f"minimum_item_bytes ({minimum_item_bytes} bytes)"
+        )
+    if comp.no_saving_count:
+        causes.append(
+            f"{comp.no_saving_count} item(s) would not shrink the "
+            "file, because the reference line left behind is not "
+            "shorter than the item itself"
+        )
+    if not causes:
+        causes.append("the file contains no movable items")
+    return (
+        "no items were selected although the memory file is "
+        f"{comp.current_size - comp.budget} bytes over its "
+        f"{comp.budget}-byte budget: "
+        + "; ".join(causes)
+        + ". To make items movable, lower minimum_item_bytes, raise "
+        "the budget, or relax the protection settings."
     )
 
 
@@ -3078,6 +3232,14 @@ def build_overflow_plan(
             "the memory file contains an unclosed code fence; item "
             "boundaries cannot be determined safely, so no plan was "
             "created. Fix the fence and try again."
+        )
+    if comp.current_size > comp.budget and not comp.selected:
+        plan_config = config.get("overflow_plan", {})
+        comp.warnings.append(
+            no_selection_explanation(
+                comp,
+                int(plan_config.get("minimum_item_bytes", 400)),
+            )
         )
     matched_protected = require_protected_sections_present(text, config)
     plan: dict[str, Any] = {
@@ -3111,6 +3273,7 @@ def build_overflow_plan(
                 "original_bytes": candidate.original_bytes,
                 "replacement_bytes": candidate.replacement_bytes,
                 "estimated_saving_bytes": candidate.estimated_saving_bytes,
+                "selection_reason": candidate.selection_reason,
             }
             for candidate in comp.selected
         ],
@@ -7973,6 +8136,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     f"MEMORY.md size after moves: {projected} bytes "
                     f"(budget {budget})"
                 )
+                for entry in plan["items"]:
+                    print(
+                        f"- [{entry['section']}] line "
+                        f"{entry['line_number']} {entry['title']}: "
+                        f"{entry.get('selection_reason', '')}"
+                    )
                 for warning in plan["warnings"]:
                     print(f"Warning: {warning}")
             return EXIT_OK if projected <= budget else EXIT_WARNING
